@@ -295,6 +295,30 @@ class TurfDetailView(views.APIView):
         )
 
 
+def _apply_public_slot_cache_headers(response, request):
+    """
+    Attach cache-friendly headers for public/anonymous slot availability reads so
+    Cloudflare Worker edge caching can serve stale-while-revalidate safely.
+    Authenticated staff/admin responses include private booking details and must
+    never be cached publicly.
+    """
+    is_staff_or_admin = bool(
+        request.user
+        and request.user.is_authenticated
+        and (
+            getattr(request.user, "role", "") in ("ADMIN", "STAFF")
+            or request.user.is_superuser
+        )
+    )
+    if is_staff_or_admin or request.META.get("HTTP_AUTHORIZATION"):
+        response["Cache-Control"] = "private, no-store"
+        response["Vary"] = "Origin, Authorization"
+    else:
+        response["Cache-Control"] = "public, max-age=15, s-maxage=30, stale-while-revalidate=604800"
+        response["Vary"] = "Origin, Authorization"
+    return response
+
+
 class TurfAvailabilityView(views.APIView):
     permission_classes = [permissions.AllowAny]
 
@@ -328,7 +352,7 @@ class TurfAvailabilityView(views.APIView):
         availability_data = SchedulingEngine.get_turf_availability(
             turf=turf, date_obj=date_obj, user=request.user
         )
-        return Response(availability_data)
+        return _apply_public_slot_cache_headers(Response(availability_data), request)
 
 
 class DailyScheduleView(views.APIView):
@@ -365,12 +389,13 @@ class DailyScheduleView(views.APIView):
             pricing_context=pricing_context,
         )
 
-        return Response(
+        response = Response(
             {
                 "date": str(date_obj),
                 "turfs": turfs_data,
             }
         )
+        return _apply_public_slot_cache_headers(response, request)
 
 
 class SeedInitView(views.APIView):

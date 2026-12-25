@@ -6,7 +6,7 @@ from rest_framework import status, views, permissions
 from rest_framework.response import Response
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from django.db import models
+from django.db import IntegrityError, models
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,17 @@ class LockSlotView(views.APIView):
             lock_token=lock_token,
         )
         if not success:
-            return Response({"error": result}, status=status.HTTP_409_CONFLICT)
+            is_booked = "already booked" in str(result).lower()
+            error_code = "SLOT_ALREADY_BOOKED" if is_booked else "SLOT_UNAVAILABLE"
+            user_message = (
+                "This slot was just booked by someone else."
+                if is_booked
+                else str(result)
+            )
+            return Response(
+                {"error": error_code, "message": user_message},
+                status=status.HTTP_409_CONFLICT,
+            )
 
         # Broadcast live slot lock to all connected clients
         publish_event(
@@ -308,8 +318,30 @@ class BookingListCreateView(views.APIView):
             return Response(
                 BookingSerializer(booking).data, status=status.HTTP_201_CREATED
             )
+        except IntegrityError:
+            return Response(
+                {
+                    "error": "SLOT_ALREADY_BOOKED",
+                    "message": "This slot was just booked by someone else.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
         except ValueError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            err_text = str(e)
+            if any(
+                phrase in err_text.lower()
+                for phrase in ("already booked", "held by another", "under maintenance")
+            ):
+                return Response(
+                    {
+                        "error": "SLOT_ALREADY_BOOKED",
+                        "message": "This slot was just booked by someone else."
+                        if "already booked" in err_text.lower()
+                        else err_text,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response({"error": err_text}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class BookingDetailView(views.APIView):
@@ -397,8 +429,30 @@ class CancelBookingView(views.APIView):
                 },
             )
             return Response(BookingSerializer(updated_booking).data)
+        except IntegrityError:
+            return Response(
+                {
+                    "error": "SLOT_ALREADY_BOOKED",
+                    "message": "This slot was just booked by someone else.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
         except ValueError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            err_text = str(e)
+            if any(
+                phrase in err_text.lower()
+                for phrase in ("already booked", "held by another", "under maintenance")
+            ):
+                return Response(
+                    {
+                        "error": "SLOT_ALREADY_BOOKED",
+                        "message": "This slot was just booked by someone else."
+                        if "already booked" in err_text.lower()
+                        else err_text,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response({"error": err_text}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class RescheduleBookingView(views.APIView):
@@ -441,8 +495,30 @@ class RescheduleBookingView(views.APIView):
                 user=request.user,
             )
             return Response(BookingSerializer(rescheduled).data)
+        except IntegrityError:
+            return Response(
+                {
+                    "error": "SLOT_ALREADY_BOOKED",
+                    "message": "This slot was just booked by someone else.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
         except ValueError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            err_text = str(e)
+            if any(
+                phrase in err_text.lower()
+                for phrase in ("already booked", "held by another", "under maintenance")
+            ):
+                return Response(
+                    {
+                        "error": "SLOT_ALREADY_BOOKED",
+                        "message": "This slot was just booked by someone else."
+                        if "already booked" in err_text.lower()
+                        else err_text,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response({"error": err_text}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class StaffTodayBookingsView(views.APIView):
@@ -636,8 +712,30 @@ class StaffWalkInBookingView(views.APIView):
             return Response(
                 BookingSerializer(booking).data, status=status.HTTP_201_CREATED
             )
+        except IntegrityError:
+            return Response(
+                {
+                    "error": "SLOT_ALREADY_BOOKED",
+                    "message": "This slot was just booked by someone else.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
         except ValueError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            err_text = str(e)
+            if any(
+                phrase in err_text.lower()
+                for phrase in ("already booked", "held by another", "under maintenance")
+            ):
+                return Response(
+                    {
+                        "error": "SLOT_ALREADY_BOOKED",
+                        "message": "This slot was just booked by someone else."
+                        if "already booked" in err_text.lower()
+                        else err_text,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response({"error": err_text}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             logger.exception("Walk-in booking error")
             return Response(
@@ -705,8 +803,30 @@ class RecordOfflinePaymentView(views.APIView):
                 },
                 status=status.HTTP_200_OK,
             )
+        except IntegrityError:
+            return Response(
+                {
+                    "error": "SLOT_ALREADY_BOOKED",
+                    "message": "This slot was just booked by someone else.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
         except ValueError as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            err_text = str(e)
+            if any(
+                phrase in err_text.lower()
+                for phrase in ("already booked", "held by another", "under maintenance")
+            ):
+                return Response(
+                    {
+                        "error": "SLOT_ALREADY_BOOKED",
+                        "message": "This slot was just booked by someone else."
+                        if "already booked" in err_text.lower()
+                        else err_text,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response({"error": err_text}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class GuestPassLookupView(views.APIView):

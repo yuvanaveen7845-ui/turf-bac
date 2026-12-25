@@ -79,6 +79,13 @@ class Booking(models.Model):
             models.Index(fields=["turf", "date"], name="booking_turf_date_idx"),
             models.Index(fields=["status", "date"], name="booking_stat_date_idx"),
         ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["turf", "date", "start_time"],
+                condition=~models.Q(status__in=["CANCELLED", "REFUNDED", "NO_SHOW"]),
+                name="unique_active_booking_slot",
+            ),
+        ]
 
     def __str__(self):
         return f"{self.booking_id} | {self.turf.name} | {self.date} [{self.status}]"

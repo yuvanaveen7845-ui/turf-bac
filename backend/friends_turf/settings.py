@@ -232,8 +232,20 @@ CORS_ALLOWED_ORIGIN_REGEXES = [
     r"^https:\/\/.*\.onrender\.com$",
     r"^https:\/\/.*\.vercel\.app$",
     r"^https:\/\/.*\.pages\.dev$",
+    r"^https:\/\/.*\.workers\.dev$",
     r"^https:\/\/.*\.friendsturf\.in$",
     r"^https:\/\/.*\.friendsturf\.com$",
+]
+CORS_EXPOSE_HEADERS = [
+    "X-Cache-Status",
+    "X-Edge-Cached-At",
+]
+from corsheaders.defaults import default_headers
+CORS_ALLOW_HEADERS = list(default_headers) + [
+    "cache-control",
+    "pragma",
+    "x-edge-rewarm",
+    "x-edge-refresh-secret",
 ]
 
 # CSRF Trusted Origins for HTTPS requests in production
@@ -244,6 +256,7 @@ DEFAULT_CSRF_TRUSTED_ORIGINS = [
     "https://huggingface.co",
     "https://*.vercel.app",
     "https://*.pages.dev",
+    "https://*.workers.dev",
     "https://turf-fron.pages.dev",
     "https://friendsturf.in",
     "https://*.friendsturf.in",

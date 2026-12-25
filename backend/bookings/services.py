@@ -14,6 +14,7 @@ from wallet.models import WalletTransaction
 from audit.models import AuditLog
 from accounts.settings_helper import BusinessSettingsHelper
 from payments.cancellation import CancellationPolicyEngine
+from turfs.edge_cache import schedule_edge_slot_rewarm
 
 
 class BookingEngine:
@@ -454,6 +455,8 @@ class BookingEngine:
                 },
             )
 
+            schedule_edge_slot_rewarm(turf.id, date_obj)
+
         return booking
 
     @classmethod
@@ -571,6 +574,8 @@ class BookingEngine:
                 },
             )
 
+            schedule_edge_slot_rewarm(booking.turf_id, booking.date)
+
         return booking
 
     @classmethod
@@ -667,6 +672,7 @@ class BookingEngine:
             TimeSlot.objects.bulk_update(new_slots, ["status", "booking_id"])
             booking.slots.add(*new_slots)
 
+            old_date = booking.date
             booking.date = new_date
             booking.start_time = new_slots[0].start_time
             booking.end_time = new_slots[-1].end_time
@@ -702,6 +708,10 @@ class BookingEngine:
                     "balance_due": float(balance_due),
                 },
             )
+
+            schedule_edge_slot_rewarm(booking.turf_id, old_date)
+            if old_date != new_date:
+                schedule_edge_slot_rewarm(booking.turf_id, new_date)
 
         return booking
 

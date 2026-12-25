@@ -238,7 +238,8 @@ class CreateRazorpayOrderView(views.APIView):
                         )
                     return Response(
                         {
-                            "error": f"Slot {slot.start_time.strftime('%I:%M %p')} has already been booked by another player.",
+                            "error": "SLOT_ALREADY_BOOKED",
+                            "message": "This slot was just booked by someone else.",
                             "code": "SLOT_ALREADY_BOOKED",
                         },
                         status=status.HTTP_409_CONFLICT,
@@ -1119,7 +1120,10 @@ class WalletBookingPaymentView(views.APIView):
         for slot in slots:
             if slot.status == "BOOKED":
                 return Response(
-                    {"error": f"Slot {slot.start_time.strftime('%H:%M')} is already booked."},
+                    {
+                        "error": "SLOT_ALREADY_BOOKED",
+                        "message": "This slot was just booked by someone else.",
+                    },
                     status=status.HTTP_409_CONFLICT,
                 )
             if slot.status == "MAINTENANCE":
@@ -1173,25 +1177,40 @@ class WalletBookingPaymentView(views.APIView):
         prof.save()
 
         booking_id = Booking.generate_booking_id(date_obj)
-        booking = Booking.objects.create(
-            booking_id=booking_id,
-            customer=request.user,
-            turf=turf,
-            date=date_obj,
-            start_time=slots[0].start_time,
-            end_time=slots[-1].end_time,
-            booking_type="REGULAR",
-            status="CONFIRMED",
-            total_amount=Decimal(str(price_data["subtotal"])),
-            discount_amount=Decimal(str(price_data["total_discount"])),
-            tax_amount=Decimal(str(price_data["tax_amount"])),
-            final_amount=final_amt,
-            amount_paid=final_amt,
-            balance_due=Decimal("0.00"),
-            coupon_code="",
-            pricing_breakdown=price_data,
-            notes=notes,
-        )
+        from django.db import IntegrityError
+        from turfs.edge_cache import schedule_edge_slot_rewarm
+
+        try:
+            booking = Booking.objects.create(
+                booking_id=booking_id,
+                customer=request.user,
+                turf=turf,
+                date=date_obj,
+                start_time=slots[0].start_time,
+                end_time=slots[-1].end_time,
+                booking_type="REGULAR",
+                status="CONFIRMED",
+                total_amount=Decimal(str(price_data["subtotal"])),
+                discount_amount=Decimal(str(price_data["total_discount"])),
+                tax_amount=Decimal(str(price_data["tax_amount"])),
+                final_amount=final_amt,
+                amount_paid=final_amt,
+                balance_due=Decimal("0.00"),
+                coupon_code="",
+                pricing_breakdown=price_data,
+                notes=notes,
+            )
+        except IntegrityError:
+            transaction.set_rollback(True)
+            return Response(
+                {
+                    "error": "SLOT_ALREADY_BOOKED",
+                    "message": "This slot was just booked by someone else.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        schedule_edge_slot_rewarm(turf.id, date_obj)
 
         for slot in slots:
             slot.status = "BOOKED"

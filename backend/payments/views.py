@@ -1,3 +1,4 @@
+import logging
 import re
 import csv
 import json
@@ -6,7 +7,7 @@ from decimal import Decimal
 from datetime import datetime, timedelta
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from django.db import transaction, models
+from django.db import IntegrityError, transaction, models
 from django.db.models import Sum, Q, Count, Avg
 from django.http import HttpResponse, HttpResponseRedirect
 from django.views.decorators.csrf import csrf_exempt
@@ -23,6 +24,8 @@ from .receipts import ReceiptGenerator
 from .reconciliation import ReconciliationEngine
 from .cancellation import CancellationPolicyEngine
 from bookings.models import Booking
+from promotions.models import Coupon
+from turfs.edge_cache import schedule_edge_slot_rewarm
 from bookings.serializers import BookingSerializer
 from turfs.models import Turf, TimeSlot
 from pricing.engine import PricingEngine
@@ -40,6 +43,48 @@ from accounts.permissions import (
 )
 from accounts.settings_helper import BusinessSettingsHelper
 from realtime.events import publish_event
+
+logger = logging.getLogger(__name__)
+
+
+def _credit_wallet_auto_refund(booking, payment, description):
+    """Credits a captured payment to the booking customer's wallet safely under a row lock."""
+    from accounts.models import CustomerProfile
+
+    prof = CustomerProfile.objects.select_for_update().filter(user=booking.customer).first()
+    if not prof:
+        return False
+    prof.wallet_balance = Decimal(str(prof.wallet_balance)) + payment.amount
+    prof.save(update_fields=["wallet_balance"])
+    WalletTransaction.objects.create(
+        customer=booking.customer,
+        amount=payment.amount,
+        transaction_type="CREDIT",
+        source="REFUND",
+        reference_id=booking.booking_id,
+        description=description,
+        balance_after=prof.wallet_balance,
+    )
+    return True
+
+
+def _mark_payment_paid(payment, razorpay_payment_id, razorpay_signature, now):
+    payment.status = "PAID"
+    payment.provider_payment_id = razorpay_payment_id
+    if razorpay_signature is not None:
+        payment.provider_signature = razorpay_signature
+    payment.paid_at = now
+    payment.completed_at = now
+    payment.save()
+
+
+def _refund_claimed_slot(booking, payment, razorpay_payment_id, razorpay_signature, now, reason, description):
+    _mark_payment_paid(payment, razorpay_payment_id, razorpay_signature, now)
+    if booking.can_transition_to("CANCELLED"):
+        booking.transition_to("CANCELLED")
+    booking.cancel_reason = reason
+    booking.save()
+    _credit_wallet_auto_refund(booking, payment, description)
 
 
 class CreateRazorpayOrderView(views.APIView):
@@ -513,26 +558,12 @@ class VerifyRazorpayPaymentView(views.APIView):
 
         # Attack Mitigation: Check if booking was cancelled while checkout was in progress
         if booking.status in ("CANCELLED", "REFUNDED"):
-            payment.status = "PAID"
-            payment.provider_payment_id = razorpay_payment_id
-            payment.provider_signature = razorpay_signature or ""
-            payment.paid_at = now
-            payment.completed_at = now
-            payment.save()
-
-            if hasattr(booking.customer, "customer_profile"):
-                prof = booking.customer.customer_profile
-                prof.wallet_balance += payment.amount
-                prof.save()
-                WalletTransaction.objects.create(
-                    customer=booking.customer,
-                    amount=payment.amount,
-                    transaction_type="CREDIT",
-                    source="REFUND",
-                    reference_id=booking.booking_id,
-                    description=f"Auto-refund to wallet: payment on cancelled booking {booking.booking_id}",
-                    balance_after=prof.wallet_balance,
-                )
+            _mark_payment_paid(payment, razorpay_payment_id, razorpay_signature or "", now)
+            _credit_wallet_auto_refund(
+                booking,
+                payment,
+                f"Auto-refund to wallet: payment on cancelled booking {booking.booking_id}",
+            )
             return Response(
                 {
                     "error": "This booking was cancelled. Your payment has been credited to your Turf Cash Wallet.",
@@ -541,33 +572,22 @@ class VerifyRazorpayPaymentView(views.APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Attack Mitigation: Check if slots were claimed by another user after lock expired
-        slot_conflicts = booking.slots.filter(status="BOOKED").exclude(booking_id=booking.booking_id)
-        if slot_conflicts.exists():
-            payment.status = "PAID"
-            payment.provider_payment_id = razorpay_payment_id
-            payment.provider_signature = razorpay_signature or ""
-            payment.paid_at = now
-            payment.completed_at = now
-            payment.save()
-
-            booking.transition_to("CANCELLED")
-            booking.cancel_reason = "Hold expired and slot claimed by another customer."
-            booking.save()
-
-            if hasattr(booking.customer, "customer_profile"):
-                prof = booking.customer.customer_profile
-                prof.wallet_balance += payment.amount
-                prof.save()
-                WalletTransaction.objects.create(
-                    customer=booking.customer,
-                    amount=payment.amount,
-                    transaction_type="CREDIT",
-                    source="REFUND",
-                    reference_id=booking.booking_id,
-                    description=f"Auto-refund to wallet: slot claimed for {booking.booking_id}",
-                    balance_after=prof.wallet_balance,
-                )
+        # Attack Mitigation: Lock slots and check if claimed by another user after lock expired
+        booking_slots = list(booking.slots.select_for_update())
+        slot_conflicts = any(
+            s.status == "BOOKED" and s.booking_id != booking.booking_id
+            for s in booking_slots
+        )
+        if slot_conflicts:
+            _refund_claimed_slot(
+                booking,
+                payment,
+                razorpay_payment_id,
+                razorpay_signature or "",
+                now,
+                "Hold expired and slot claimed by another customer.",
+                f"Auto-refund to wallet: slot claimed for {booking.booking_id}",
+            )
             return Response(
                 {
                     "error": "Your hold expired and the pitch was reserved by another customer. Payment has been credited to your Turf Cash Wallet.",
@@ -576,26 +596,43 @@ class VerifyRazorpayPaymentView(views.APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        payment.status = "PAID"
-        payment.provider_payment_id = razorpay_payment_id
-        payment.provider_signature = razorpay_signature or ""
-        payment.paid_at = now
-        payment.completed_at = now
-        payment.save()
+        _mark_payment_paid(payment, razorpay_payment_id, razorpay_signature or "", now)
 
-        # Update Booking state to CONFIRMED
+        # Update Booking state to CONFIRMED (savepoint handles concurrent unique_active_booking_slot race)
         booking.amount_paid = min(booking.final_amount, booking.amount_paid + payment.amount)
         booking.balance_due = max(Decimal("0.00"), booking.final_amount - booking.amount_paid)
         if booking.can_transition_to("CONFIRMED"):
             booking.transition_to("CONFIRMED")
-        booking.save()
+        try:
+            with transaction.atomic():
+                booking.save()
+        except IntegrityError:
+            booking.refresh_from_db()
+            _refund_claimed_slot(
+                booking,
+                payment,
+                razorpay_payment_id,
+                razorpay_signature or "",
+                now,
+                "Hold expired and slot claimed by another customer.",
+                f"Auto-refund to wallet: slot claimed for {booking.booking_id}",
+            )
+            return Response(
+                {
+                    "error": "Your hold expired and the pitch was reserved by another customer. Payment has been credited to your Turf Cash Wallet.",
+                    "code": "SLOT_CLAIMED_REFUNDED_TO_WALLET",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
 
         # Mark all slots permanently BOOKED
-        for slot in booking.slots.all():
+        for slot in booking_slots:
             slot.status = "BOOKED"
             slot.locked_until = None
             slot.locked_by = None
             slot.save()
+
+        schedule_edge_slot_rewarm(booking.turf_id, booking.date)
 
         # Generate Cryptographic QR Ticket
         QRService.generate_qr_for_booking(booking)
@@ -993,60 +1030,110 @@ class RazorpayCallbackView(views.APIView):
         now = timezone.now()
 
         if payment:
-            # Check if payment was already confirmed
-            if payment.status not in ("PAID", "SUCCESSFUL"):
-                payment.status = "PAID"
-                payment.provider_payment_id = razorpay_payment_id
-                payment.provider_signature = razorpay_signature or ""
-                payment.paid_at = now
-                payment.completed_at = now
-                payment.save()
+            with transaction.atomic():
+                payment = Payment.objects.select_for_update().get(pk=payment.pk)
+                booking = Booking.objects.select_for_update().get(pk=payment.booking.pk) if payment.booking_id else None
 
-            booking = payment.booking
-            if booking:
-                if payment.payment_type == "BALANCE":
-                    booking.amount_paid = min(booking.final_amount, booking.amount_paid + payment.amount)
-                    booking.balance_due = max(Decimal("0.00"), booking.final_amount - booking.amount_paid)
-                    booking.save(update_fields=["amount_paid", "balance_due", "updated_at"])
-                    try:
-                        QRService.generate_qr_for_booking(booking)
-                    except Exception:
-                        pass
-                    try:
-                        EmailNotificationService.send_booking_confirmation_email_async(booking.booking_id)
-                    except Exception as mail_err:
-                        logger.warning(f"Async email dispatch failed in callback balance view: {mail_err}")
-                    return HttpResponseRedirect(f"{frontend_url}/confirmation/{booking.booking_id}")
+                # Idempotency: if payment was already processed (e.g. by webhook or verify API),
+                # never double-add payment.amount to booking.amount_paid.
+                if payment.status in ("PAID", "SUCCESSFUL"):
+                    if booking:
+                        return HttpResponseRedirect(f"{frontend_url}/confirmation/{booking.booking_id}")
+                    return HttpResponseRedirect(
+                        f"{frontend_url}/payment-callback?razorpay_order_id={razorpay_order_id}&razorpay_payment_id={razorpay_payment_id}&razorpay_signature={razorpay_signature or ''}"
+                    )
+
+                if booking:
+                    if booking.status in ("CANCELLED", "REFUNDED"):
+                        _mark_payment_paid(payment, razorpay_payment_id, razorpay_signature or "", now)
+                        _credit_wallet_auto_refund(
+                            booking,
+                            payment,
+                            f"Auto-refund to wallet: payment on cancelled booking {booking.booking_id}",
+                        )
+                        return HttpResponseRedirect(f"{frontend_url}/checkout?error=BookingCancelledRefundedToWallet")
+
+                    if payment.payment_type == "BALANCE":
+                        _mark_payment_paid(payment, razorpay_payment_id, razorpay_signature or "", now)
+                        booking.amount_paid = min(booking.final_amount, booking.amount_paid + payment.amount)
+                        booking.balance_due = max(Decimal("0.00"), booking.final_amount - booking.amount_paid)
+                        booking.save(update_fields=["amount_paid", "balance_due", "updated_at"])
+                        try:
+                            QRService.generate_qr_for_booking(booking)
+                        except Exception:
+                            pass
+                        try:
+                            EmailNotificationService.send_booking_confirmation_email_async(booking.booking_id)
+                        except Exception as mail_err:
+                            logger.warning(f"Async email dispatch failed in callback balance view: {mail_err}")
+                        return HttpResponseRedirect(f"{frontend_url}/confirmation/{booking.booking_id}")
+                    else:
+                        booking_slots = list(booking.slots.select_for_update())
+                        if booking.status in ("PAYMENT_PENDING", "UPCOMING"):
+                            slot_conflicts = any(
+                                s.status == "BOOKED" and s.booking_id != booking.booking_id
+                                for s in booking_slots
+                            )
+                            if slot_conflicts:
+                                _refund_claimed_slot(
+                                    booking,
+                                    payment,
+                                    razorpay_payment_id,
+                                    razorpay_signature or "",
+                                    now,
+                                    "Hold expired and slot claimed by another customer.",
+                                    f"Auto-refund to wallet: slot claimed for {booking.booking_id}",
+                                )
+                                return HttpResponseRedirect(f"{frontend_url}/checkout?error=SlotClaimedRefundedToWallet")
+
+                        _mark_payment_paid(payment, razorpay_payment_id, razorpay_signature or "", now)
+                        booking.amount_paid = min(booking.final_amount, booking.amount_paid + payment.amount)
+                        booking.balance_due = max(Decimal("0.00"), booking.final_amount - booking.amount_paid)
+                        if booking.can_transition_to("CONFIRMED"):
+                            booking.transition_to("CONFIRMED")
+                        try:
+                            with transaction.atomic():
+                                booking.save(update_fields=["status", "amount_paid", "balance_due", "updated_at"])
+                        except IntegrityError:
+                            booking.refresh_from_db()
+                            _refund_claimed_slot(
+                                booking,
+                                payment,
+                                razorpay_payment_id,
+                                razorpay_signature or "",
+                                now,
+                                "Hold expired and slot claimed by another customer.",
+                                f"Auto-refund to wallet: slot claimed for {booking.booking_id}",
+                            )
+                            return HttpResponseRedirect(f"{frontend_url}/checkout?error=SlotClaimedRefundedToWallet")
+
+                        for slot in booking_slots:
+                            slot.status = "BOOKED"
+                            slot.locked_until = None
+                            slot.locked_by = None
+                            slot.save(update_fields=["status", "locked_until", "locked_by"])
+
+                        schedule_edge_slot_rewarm(booking.turf_id, booking.date)
+
+                        if booking.coupon_code:
+                            coupon = Coupon.objects.filter(code__iexact=booking.coupon_code).first()
+                            if coupon:
+                                coupon.usage_count += 1
+                                coupon.save(update_fields=["usage_count"])
+
+                        try:
+                            QRService.generate_qr_for_booking(booking)
+                        except Exception:
+                            pass
+
+                        try:
+                            EmailNotificationService.send_booking_confirmation_email_async(booking.booking_id)
+                        except Exception as mail_err:
+                            logger.warning(f"Async email dispatch failed in callback view: {mail_err}")
+
+                        return HttpResponseRedirect(f"{frontend_url}/confirmation/{booking.booking_id}")
                 else:
-                    booking.amount_paid = min(booking.final_amount, booking.amount_paid + payment.amount)
-                    booking.balance_due = max(Decimal("0.00"), booking.final_amount - booking.amount_paid)
-                    if booking.can_transition_to("CONFIRMED"):
-                        booking.transition_to("CONFIRMED")
-                    booking.save(update_fields=["status", "amount_paid", "balance_due", "updated_at"])
-
-                    for slot in booking.slots.all():
-                        slot.status = "BOOKED"
-                        slot.locked_until = None
-                        slot.locked_by = None
-                        slot.save(update_fields=["status", "locked_until", "locked_by"])
-
-                    if booking.coupon_code:
-                        coupon = Coupon.objects.filter(code__iexact=booking.coupon_code).first()
-                        if coupon:
-                            coupon.usage_count += 1
-                            coupon.save(update_fields=["usage_count"])
-
-                    try:
-                        QRService.generate_qr_for_booking(booking)
-                    except Exception:
-                        pass
-
-                    try:
-                        EmailNotificationService.send_booking_confirmation_email_async(booking.booking_id)
-                    except Exception as mail_err:
-                        logger.warning(f"Async email dispatch failed in callback view: {mail_err}")
-
-                    return HttpResponseRedirect(f"{frontend_url}/confirmation/{booking.booking_id}")
+                    _mark_payment_paid(payment, razorpay_payment_id, razorpay_signature or "", now)
 
         # Wallet or other transaction fallback
         return HttpResponseRedirect(
@@ -1333,38 +1420,76 @@ class RazorpayWebhookView(views.APIView):
 
                     payment = Payment.objects.select_for_update().filter(provider_order_id=rzp_order_id).first()
                     if payment and payment.status not in ("PAID", "SUCCESSFUL"):
-                        payment.status = "PAID"
-                        payment.provider_payment_id = rzp_payment_id
-                        payment.paid_at = timezone.now()
-                        payment.completed_at = timezone.now()
-                        payment.save()
-
+                        now = timezone.now()
                         if payment.booking:
                             booking = Booking.objects.select_for_update().get(pk=payment.booking.pk)
-                            booking.amount_paid = min(booking.final_amount, booking.amount_paid + payment.amount)
-                            booking.balance_due = max(Decimal("0.00"), booking.final_amount - booking.amount_paid)
-                            if booking.can_transition_to("CONFIRMED"):
-                                booking.transition_to("CONFIRMED")
-                            booking.save()
+                            if booking.status in ("CANCELLED", "REFUNDED"):
+                                _mark_payment_paid(payment, rzp_payment_id, None, now)
+                                _credit_wallet_auto_refund(
+                                    booking,
+                                    payment,
+                                    f"Auto-refund to wallet: webhook payment on cancelled booking {booking.booking_id}",
+                                )
+                            else:
+                                booking_slots = list(booking.slots.select_for_update())
+                                has_conflict = booking.status in ("PAYMENT_PENDING", "UPCOMING") and any(
+                                    s.status == "BOOKED" and s.booking_id != booking.booking_id
+                                    for s in booking_slots
+                                )
+                                if has_conflict:
+                                    _refund_claimed_slot(
+                                        booking,
+                                        payment,
+                                        rzp_payment_id,
+                                        None,
+                                        now,
+                                        "Hold expired and slot claimed by another customer.",
+                                        f"Auto-refund to wallet: slot claimed for {booking.booking_id}",
+                                    )
+                                else:
+                                    _mark_payment_paid(payment, rzp_payment_id, None, now)
+                                    booking.amount_paid = min(booking.final_amount, booking.amount_paid + payment.amount)
+                                    booking.balance_due = max(Decimal("0.00"), booking.final_amount - booking.amount_paid)
+                                    if booking.can_transition_to("CONFIRMED"):
+                                        booking.transition_to("CONFIRMED")
+                                    try:
+                                        with transaction.atomic():
+                                            booking.save()
+                                    except IntegrityError:
+                                        booking.refresh_from_db()
+                                        _refund_claimed_slot(
+                                            booking,
+                                            payment,
+                                            rzp_payment_id,
+                                            None,
+                                            now,
+                                            "Hold expired and slot claimed by another customer.",
+                                            f"Auto-refund to wallet: slot claimed for {booking.booking_id}",
+                                        )
+                                    else:
+                                        for slot in booking_slots:
+                                            slot.status = "BOOKED"
+                                            slot.locked_until = None
+                                            slot.locked_by = None
+                                            slot.save()
 
-                            for slot in booking.slots.all():
-                                slot.status = "BOOKED"
-                                slot.locked_until = None
-                                slot.locked_by = None
-                                slot.save()
+                                        schedule_edge_slot_rewarm(booking.turf_id, booking.date)
 
-                            try:
-                                QRService.generate_qr_for_booking(booking)
-                            except Exception as qr_err:
-                                logger.warning(f"Webhook QR generation warning: {qr_err}")
+                                        try:
+                                            QRService.generate_qr_for_booking(booking)
+                                        except Exception as qr_err:
+                                            logger.warning(f"Webhook QR generation warning: {qr_err}")
 
-                            booking_to_notify = booking.booking_id
+                                        booking_to_notify = booking.booking_id
                         elif payment.customer:
+                            _mark_payment_paid(payment, rzp_payment_id, None, now)
                             # Wallet top-up
                             customer_profile = getattr(payment.customer, "customer_profile", None)
                             if customer_profile:
                                 customer_profile.wallet_balance += amount
                                 customer_profile.save()
+                        else:
+                            _mark_payment_paid(payment, rzp_payment_id, None, now)
 
                 elif event == "payment.failed":
                     payment_entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
@@ -1811,6 +1936,7 @@ class RefundListView(views.APIView):
                         s.locked_until = None
                         s.locked_by = None
                         s.save()
+                    schedule_edge_slot_rewarm(booking.turf_id, booking.date)
         booking.save()
 
         # 10. Notifications, Auditing & Real-time Event
@@ -1952,6 +2078,8 @@ class ManualCollectPaymentView(views.APIView):
             slot.locked_until = None
             slot.locked_by = None
             slot.save()
+
+        schedule_edge_slot_rewarm(booking.turf_id, booking.date)
 
         # Generate QR match pass if eligible
         QRService.generate_qr_for_booking(booking)

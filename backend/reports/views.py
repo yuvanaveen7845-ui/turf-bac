@@ -6,6 +6,7 @@ from django.conf import settings
 from rest_framework import status, views, permissions
 from rest_framework.response import Response
 from django.utils import timezone
+from django.db import transaction
 from django.db.models import Sum, Count, Avg
 
 from bookings.models import Booking

@@ -655,6 +655,14 @@ class StaffWalkInBookingView(views.APIView):
                     },
                     status=status.HTTP_201_CREATED,
                 )
+            except IntegrityError:
+                return Response(
+                    {
+                        "error": "SLOT_ALREADY_BOOKED",
+                        "message": "This slot was just booked by someone else.",
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
             except ValueError as e:
                 return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
             except Exception as e:

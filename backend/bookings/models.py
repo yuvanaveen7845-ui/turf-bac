@@ -1,4 +1,5 @@
 import uuid
+from datetime import date as dt_date
 from django.db import models
 from django.conf import settings
 from django.utils import timezone
@@ -83,7 +84,8 @@ class Booking(models.Model):
             models.UniqueConstraint(
                 fields=["turf", "date", "start_time"],
                 condition=models.Q(
-                    status__in=["UPCOMING", "CONFIRMED", "CHECKED_IN", "IN_PROGRESS", "COMPLETED"]
+                    date__gte=dt_date(2026, 12, 25),
+                    status__in=["UPCOMING", "CONFIRMED", "CHECKED_IN", "IN_PROGRESS", "COMPLETED"],
                 ),
                 name="unique_active_booking_slot",
             ),

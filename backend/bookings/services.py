@@ -1,3 +1,4 @@
+import logging
 import uuid
 from datetime import datetime, timedelta, date, time
 from decimal import Decimal
@@ -15,6 +16,8 @@ from audit.models import AuditLog
 from accounts.settings_helper import BusinessSettingsHelper
 from payments.cancellation import CancellationPolicyEngine
 from turfs.edge_cache import schedule_edge_slot_rewarm
+
+logger = logging.getLogger(__name__)
 
 
 class BookingEngine:
@@ -818,5 +821,7 @@ class BookingEngine:
                     "reference": txn_ref,
                 },
             )
+
+            schedule_edge_slot_rewarm(booking.turf_id, booking.date)
 
         return payment

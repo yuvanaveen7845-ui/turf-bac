@@ -82,7 +82,9 @@ class Booking(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=["turf", "date", "start_time"],
-                condition=~models.Q(status__in=["CANCELLED", "REFUNDED", "NO_SHOW"]),
+                condition=models.Q(
+                    status__in=["UPCOMING", "CONFIRMED", "CHECKED_IN", "IN_PROGRESS", "COMPLETED"]
+                ),
                 name="unique_active_booking_slot",
             ),
         ]
